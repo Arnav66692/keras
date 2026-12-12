@@ -517,6 +517,64 @@ class ExportONNXTest(testing.TestCase):
             self.assertEqual(result[0].shape[0], expected_batch_size)
             self.assertEqual(result[0].shape[1], 5)  # Number of classes
 
+    @parameterized.named_parameters(
+        ("layer_normalization", "layer_normalization"),
+        ("rms_normalization", "rms_normalization"),
+        ("max_pooling_same", "max_pooling_same"),
+        ("average_pooling_same", "average_pooling_same"),
+    )
+    @pytest.mark.skipif(
+        config.backend() != "torch",
+        reason="Dynamic shapes are traced by TorchScript on the torch backend.",
+    )
+    def test_dynamic_shapes_export_with_shape_dependent_ops(self, layer_type):
+        """Ops whose arguments depend on the input shape export dynamically.
+
+        With a dynamic dimension the torch backend traces the model with
+        TorchScript, where the input sizes are traced values. Normalization
+        and `"same"` pooling derive op arguments from those sizes, which the
+        exporter rejected unless they stayed constant.
+        """
+        temp_filepath = os.path.join(self.get_temp_dir(), "exported_model")
+        channels_last = config.image_data_format() == "channels_last"
+        if layer_type in ("layer_normalization", "rms_normalization"):
+            layer = (
+                layers.LayerNormalization()
+                if layer_type == "layer_normalization"
+                else layers.RMSNormalization()
+            )
+            input_shape = (6, 16)
+            test_shapes = [(1, 6, 16), (2, 6, 16), (3, 6, 16)]
+        else:
+            pooling = (
+                layers.MaxPooling2D
+                if layer_type == "max_pooling_same"
+                else layers.AveragePooling2D
+            )
+            layer = pooling(3, strides=2, padding="same")
+            # Odd and even sizes need different `"same"` padding.
+            sizes = [(1, 9, 10), (2, 10, 11), (3, 13, 14)]
+            if channels_last:
+                input_shape = (None, None, 3)
+                test_shapes = [(b, h, w, 3) for b, h, w in sizes]
+            else:
+                input_shape = (3, None, None)
+                test_shapes = [(b, 3, h, w) for b, h, w in sizes]
+        model = models.Sequential([layers.Input(shape=input_shape), layer])
+        model(np.random.normal(size=test_shapes[0]).astype("float32"))
+
+        onnx.export_onnx(model, temp_filepath, verbose=False)
+
+        ort_session = onnxruntime.InferenceSession(temp_filepath)
+        input_name = ort_session.get_inputs()[0].name
+        for test_shape in test_shapes:
+            test_input = np.random.normal(size=test_shape).astype("float32")
+            self.assertAllClose(
+                ort_session.run(None, {input_name: test_input})[0],
+                model(test_input),
+                atol=1e-5,
+            )
+
     @pytest.mark.skipif(
         config.backend() != "torch",
         reason="The dynamic recurrent guard is specific to the torch backend.",

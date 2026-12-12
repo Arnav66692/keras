@@ -263,9 +263,11 @@ def _compute_padding_length(
 
     # calc. needed padding for case with stride involved
     output_size = (input_length + stride - 1) // stride
-    total_padding = max(
-        0, (output_size - 1) * stride + effective_k_size - input_length
-    )
+    total_padding = (output_size - 1) * stride + effective_k_size - input_length
+    if isinstance(total_padding, torch.Tensor):
+        total_padding = torch.clamp(total_padding, min=0)
+    else:
+        total_padding = max(0, total_padding)
 
     # divide padding evenly, with extra pixel going at the end if needed
     left_padding = total_padding // 2
@@ -308,8 +310,13 @@ def _apply_same_padding(
         )
         padding.append(pad)
 
-    # convert padding to torch format
-    if all(left == right for left, right in padding):
+    # The torch ONNX exporter traces the sizes of `inputs`, so the padding
+    # computed from them is a traced value. Pooling ops only accept a
+    # constant `padding`, so while tracing the padding is always applied
+    # with `pad()`, which exports with dynamic pads.
+    if not torch.jit.is_tracing() and all(
+        left == right for left, right in padding
+    ):
         return inputs, [left for left, _ in padding]
 
     # else, need to pad manually
@@ -1869,6 +1876,11 @@ def _normalization_operands(x, weights, axis):
     composes the normalization from elementary ops instead.
     """
     normalized_shape = tuple(x.shape[a] for a in axis)
+    if torch.jit.is_tracing():
+        # Traced sizes cannot be the static `normalized_shape` the torch
+        # ONNX exporter requires. The normalized axes always have a static
+        # size, the one the weights are built with.
+        normalized_shape = tuple(int(size) for size in normalized_shape)
     size = math.prod(normalized_shape)
     reshaped = []
     for weight in weights:
@@ -1894,7 +1906,10 @@ def rms_normalization(x, scale=None, axis=-1, epsilon=None):
         # A scalar is normalized as a single element, like the composed op.
         x = x.unsqueeze(0)
     axis = _canonical_axes(x, axis)
-    operands = _normalization_operands(x, (scale,), axis) if axis else None
+    # The torch ONNX exporter has no `rms_norm` symbolic, so the composed
+    # form is traced instead.
+    fused = axis and not torch.jit.is_tracing()
+    operands = _normalization_operands(x, (scale,), axis) if fused else None
     if operands is None:
         rrms = torch.rsqrt(
             torch.mean(torch.square(x), dim=axis, keepdim=True) + epsilon
