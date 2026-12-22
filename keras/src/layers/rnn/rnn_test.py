@@ -1,7 +1,11 @@
 import numpy as np
+import pytest
+from absl.testing import parameterized
 
 from keras.src import layers
+from keras.src import models
 from keras.src import ops
+from keras.src import optimizers
 from keras.src import random
 from keras.src import testing
 
@@ -490,3 +494,83 @@ class RNNTest(testing.TestCase):
             tpu_atol=1e-3,
             tpu_rtol=1e-3,
         )
+
+    @parameterized.named_parameters(
+        ("simple_rnn", "simple_rnn"),
+        ("lstm", "lstm"),
+        ("gru", "gru"),
+        ("stacked", "stacked"),
+        ("bidirectional", "bidirectional"),
+    )
+    @pytest.mark.requires_trainable_backend
+    def test_stateful_with_trainer(self, layer_type):
+        # The compiled steps must carry the states from one batch to the next,
+        # like calling the model directly does.
+        def make_layer():
+            if layer_type == "simple_rnn":
+                return layers.SimpleRNN(3, stateful=True)
+            if layer_type == "lstm":
+                return layers.LSTM(3, stateful=True)
+            if layer_type == "gru":
+                return layers.GRU(3, stateful=True)
+            if layer_type == "stacked":
+                cells = [layers.LSTMCell(4), layers.LSTMCell(3)]
+                return layers.RNN(cells, stateful=True)
+            return layers.Bidirectional(layers.LSTM(3, stateful=True))
+
+        model = models.Sequential(
+            [layers.Input(batch_shape=(2, 4, 3)), make_layer()]
+        )
+        reference = models.Sequential(
+            [layers.Input(batch_shape=(2, 4, 3)), make_layer()]
+        )
+        reference.set_weights(model.get_weights())
+        num_weights = len(model.weights)
+
+        x = np.random.normal(size=(6, 4, 3)).astype("float32")
+        expected = np.concatenate(
+            [
+                ops.convert_to_numpy(reference(x[i : i + 2]))
+                for i in range(0, 6, 2)
+            ]
+        )
+        self.assertAllClose(
+            model.predict(x, batch_size=2, verbose=0), expected, atol=1e-5
+        )
+
+        # The states carry over from `predict()` to `evaluate()`.
+        expected = np.concatenate(
+            [
+                ops.convert_to_numpy(reference(x[i : i + 2]))
+                for i in range(0, 6, 2)
+            ]
+        )
+        model.compile(loss="mse", optimizer=optimizers.SGD(0.0))
+        loss = model.evaluate(
+            x, np.zeros_like(expected), batch_size=2, verbose=0
+        )
+        self.assertAllClose(loss, np.mean(expected**2), atol=1e-5)
+
+        # And to `fit()`, here with a learning rate of 0.
+        expected = np.concatenate(
+            [
+                ops.convert_to_numpy(reference(x[i : i + 2]))
+                for i in range(0, 6, 2)
+            ]
+        )
+        history = model.fit(
+            x,
+            np.zeros_like(expected),
+            batch_size=2,
+            shuffle=False,
+            verbose=0,
+        )
+        self.assertAllClose(
+            history.history["loss"][0], np.mean(expected**2), atol=1e-5
+        )
+
+        # The states are not weights, and each one has its own path.
+        self.assertLen(model.weights, num_weights)
+        paths = [v.path for v in model.variables]
+        self.assertLen(set(paths), len(paths))
+        model.get_state_tree()

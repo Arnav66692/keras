@@ -291,16 +291,29 @@ class RNN(Layer):
 
     @tracking.no_automatic_dependency_tracking
     def _create_state_variables(self, batch_size):
+        initial_state = self.get_initial_state(batch_size)
         with backend.name_scope(self.name, caller=self):
-            self.states = tree.map_structure(
-                lambda value: backend.Variable(
+            # Number the states so that each variable has a unique path.
+            states = [
+                backend.Variable(
                     value,
                     trainable=False,
                     dtype=self.variable_dtype,
-                    name="rnn_state",
-                ),
-                self.get_initial_state(batch_size),
-            )
+                    name=f"rnn_state_{i}",
+                )
+                for i, value in enumerate(tree.flatten(initial_state))
+            ]
+        self.states = tree.pack_sequence_as(initial_state, states)
+
+    @property
+    def variables(self):
+        # The states are not weights, so they are not tracked, but they are
+        # part of the layer state. Trainers that run stateless steps, like the
+        # JAX one, only carry over the variables listed here.
+        variables = super().variables
+        if self.stateful and self.states is not None:
+            variables.extend(tree.flatten(self.states))
+        return variables
 
     def get_initial_state(self, batch_size):
         get_initial_state_fn = getattr(self.cell, "get_initial_state", None)
